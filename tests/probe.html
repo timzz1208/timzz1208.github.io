@@ -1,0 +1,193 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>probe · v4</title>
+<style>body{margin:0;font:12px/1.55 monospace;background:#111;color:#0f0}
+iframe{border:0;position:absolute;left:-9999px;top:0}
+pre{padding:12px;white-space:pre-wrap}</style>
+<pre id="out">running…</pre>
+<script>
+/* 版面 ＋ 狀態量測探針。
+   用法：先開伺服器（python -m http.server 8891），再開
+        http://127.0.0.1:8891/tests/probe.html
+   有 ✗ 就是有問題。整份跑完約 40 秒。 */
+
+var SIZES = [[320,720],[360,780],[390,844],[414,896],[768,1024],[1024,768],[1440,900],[1920,1080]];
+var MAX_SCREENS = 5.0;      // 頁長用「要滑幾個螢幕」衡量，比固定 px 公平
+var out = document.getElementById('out'), report = [];
+
+/* visible=true 時把 iframe 放進畫面內。
+   IntersectionObserver 會被祖先文件的可視範圍裁切，iframe 若在畫面外，
+   裡面的元素一律回報「不可見」——輪播與影片的狀態測試就必須用可見的 iframe。 */
+function frame(w, h, visible){
+  return new Promise(function(res){
+    var f = document.createElement('iframe');
+    f.width = w; f.height = h; f.src = '../index.html';
+    if (visible) f.style.cssText = 'position:fixed;left:0;top:0;z-index:9;border:0';
+    document.body.appendChild(f);
+    f.onload = function(){
+      var d = f.contentDocument;
+      // 等字型與圖片就緒再量，避免量到還沒定案的版面
+      var ready = d.fonts && d.fonts.ready ? d.fonts.ready : Promise.resolve();
+      ready.then(function(){ setTimeout(function(){ res(f); }, 900); });
+    };
+  });
+}
+function wait(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+/* 捲到指定位置。無頭瀏覽器會改變捲動位置卻不派送 scroll 事件
+   （rendering step 沒跑），所以這裡補送一個合成事件。
+   幾何位置是真的，只有事件派送缺席——補上之後測到的就是真實邏輯。 */
+function jump(W, y){
+  W.scrollTo({ top: y, left: 0, behavior: 'instant' });
+  W.dispatchEvent(new W.Event('scroll'));
+}
+
+/* 真正該判定的不是 scrollWidth（它會讀到過期值、又被 body 的 overflow-x:hidden 遮住），
+   而是「有沒有元素真的被切掉」：超出視窗寬、而且沿路沒有任何 overflow:hidden 祖先接住。
+   body 自己的 overflow-x:hidden 不算——它正是把問題藏起來的那一層。 */
+function clipped(d, W){
+  var cw = d.documentElement.clientWidth, hits = [];
+  [].slice.call(d.querySelectorAll('body *')).forEach(function(n){
+    var r = n.getBoundingClientRect();
+    if (r.width <= 0) return;
+    if (r.right <= cw + 1 && r.left >= -1) return;
+    var p = n.parentElement, safe = false;
+    while (p && p !== d.body){
+      var o = W.getComputedStyle(p);
+      if (o.overflow !== 'visible' || o.overflowX !== 'visible'){ safe = true; break; }
+      p = p.parentElement;
+    }
+    if (!safe){
+      var cls = (n.className && n.className.baseVal !== undefined) ? ('svg.' + n.className.baseVal) : (n.className || n.tagName);
+      hits.push(cls + '(' + Math.round(r.left) + '→' + Math.round(r.right) + ')');
+    }
+  });
+  return hits;
+}
+
+/* ───────── 版面掃描 ───────── */
+async function geometry(){
+  for (var i = 0; i < SIZES.length; i++){
+    var w = SIZES[i][0], h = SIZES[i][1];
+    var f = await frame(w, h);
+    var d = f.contentDocument, W = f.contentWindow;
+    var SITE = W.SITE || {};
+    var r = function(sel){ var n = d.querySelector(sel); return n ? n.getBoundingClientRect() : null; };
+
+    // 先強制重排再量：字型／canvas 晚定案時，第一次讀到的 scrollWidth 會是過期值
+    d.body.getBoundingClientRect(); void d.documentElement.offsetWidth;
+    jump(W, 0); void d.documentElement.offsetHeight;
+
+    var hero=r('#hero'), img=r('[data-portrait]'), name=r('.hero__name');
+    var cta=r('.hero__cta .btn'), hint=r('.hero__hint'), slate=r('.chrome__slate');
+    var pageH = d.documentElement.scrollHeight;
+    var screens = pageH / h;
+    var overflow = d.documentElement.scrollWidth - d.documentElement.clientWidth;
+
+    var links = [].slice.call(d.querySelectorAll('a[href]'));
+    var bad = links.filter(function(a){
+      var v = a.getAttribute('href');
+      if (v === '#') return true;
+      if (/^https:\/\//.test(v)) return false;
+      if (/^#[\w-]+$/.test(v)) return false;
+      if (/^[\w./-]+\.html$/.test(v)) return false;
+      return true;
+    });
+
+    /* 主要行動的定義是「只有一個目的地」，不是「DOM 只有一顆按鈕」。
+       頁面上可以有多顆，但必須全部指向同一個網址，且等於內容檔裡的 primary。 */
+    var prim = [].slice.call(d.querySelectorAll('[data-primary-cta]'));
+    var dests = {}; prim.forEach(function(n){ dests[n.getAttribute('href') || '(未啟用)'] = 1; });
+    var destList = Object.keys(dests);
+    var wantHref = ((SITE.socials || []).filter(function(s){ return s.primary; })[0] || {}).href;
+    var ctaOK = prim.length >= 1 && destList.length === 1 && destList[0] === wantHref;
+
+    var faceBottom = img ? img.top + img.height*0.34 : 0;
+    var covered = (name && img)
+      ? (name.top < faceBottom && name.bottom > img.top && name.left < img.right && name.right > img.left)
+      : null;
+
+    var expSection = d.querySelector('[data-exps-section]');
+    var expCount = (SITE.experiments || []).length;
+    var expOK = (expCount === 0) ? (expSection && expSection.hidden === true)
+                                 : (expSection && expSection.hidden === false);
+
+    var stack = d.querySelector('[data-promise-stack]');
+    var phrases = (SITE.heroPromise || {}).phrases || [];
+    var srText = (d.querySelector('[data-promise-sr]') || {}).textContent || '';
+    var srOK = phrases.every(function(p){ return srText.indexOf(p) >= 0; });
+
+    var L = [];
+    L.push('── ' + w + 'x' + h + ' ─────────────────');
+    var cut = clipped(d, W);
+    L.push('  內容被裁切        : ' + (cut.length ? cut.slice(0,4).join(' , ') + '  ✗' : '無 ✓'));
+    L.push('  scrollWidth 差    : ' + overflow + '（僅供參考，不判定）');
+    L.push('  全頁高度          : ' + pageH + 'px = ' + screens.toFixed(2) + ' 螢幕' + (screens>MAX_SCREENS?'  ✗':'  ✓'));
+    L.push('  臉被文字蓋到      : ' + (covered ? 'YES ✗' : 'no ✓'));
+    L.push('  主按鈕            : ' + (cta?Math.round(cta.width)+'x'+Math.round(cta.height)+(cta.height>=44?' ✓':' ✗ <44'):'- ✗'));
+    L.push('  主按鈕在首屏      : ' + (cta ? (cta.bottom <= h ? 'yes ✓' : 'NO ✗ 差 '+Math.round(cta.bottom-h)+'px') : '- ✗'));
+    L.push('  繼續探索觸控區    : ' + (hint?Math.round(hint.width)+'x'+Math.round(hint.height)+((hint.width>=44&&hint.height>=44)?' ✓':' ✗ <44'):'- ✗'));
+    L.push('  繼續探索 vs 按鈕  : ' + ((cta&&hint) ? ((hint.left<cta.right&&hint.right>cta.left&&hint.top<cta.bottom&&hint.bottom>cta.top)?'重疊 ✗':'no ✓') : '-'));
+    L.push('  右上標籤超出      : ' + (slate ? (slate.right > w-4 ? 'YES ✗':'no ✓') : 'hidden ✓'));
+    L.push('  連結總數/違規     : ' + links.length + ' / ' + bad.length + (bad.length?'  ✗ '+bad.map(function(a){return a.getAttribute('href');}).join(','):'  ✓'));
+    L.push('  主行動唯一目的地  : ' + prim.length + ' 顆 → ' + destList.length + ' 個網址' + (ctaOK?'  ✓':'  ✗ 應為 1 個且等於內容檔'));
+    L.push('  工作站數          : ' + d.querySelectorAll('.station').length + (d.querySelectorAll('.station').length===3?'  ✓':'  ✗'));
+    L.push('  精選實驗 ' + expCount + ' 篇     : ' + (expCount===0?'整區隱藏':'顯示') + (expOK?'  ✓':'  ✗'));
+    L.push('  輪播無障礙文字    : ' + (srOK?'完整 ✓':'缺句 ✗'));
+    report.push(L.join('\n'));
+    f.remove();
+  }
+}
+
+/* ───────── 狀態測試（只跑一次，390×844） ───────── */
+async function states(){
+  var L = ['── 狀態測試 390x844 ─────────────────'];
+  var f = await frame(390, 844, true);   // 必須是可見的 iframe，IO 才會真的觸發
+  var d = f.contentDocument, W = f.contentWindow;
+  var stack = d.querySelector('[data-promise-stack]');
+
+  // 1) 輪播真的會推進（跨過一次 3.6 秒 tick）
+  var i0 = stack ? stack.style.getPropertyValue('--i') : null;
+  await wait(4200);
+  var i1 = stack ? stack.style.getPropertyValue('--i') : null;
+  L.push('  輪播 4.2s 後推進   : ' + i0 + ' → ' + i1 + ((i0!==i1)?'  ✓':'  ✗ 沒動'));
+
+  // 2) 影片一開始不該有 src
+  var v = d.querySelector('video[data-lazy-src]');
+  if (!v){ L.push('  影片               : 找不到 ✗'); report.push(L.join('\n')); f.remove(); return; }
+  L.push('  初始未載入影片     : ' + (!v.getAttribute('src') ? 'yes ✓' : 'NO ✗ 首屏就載了'));
+
+  // 3) 捲到距離影片約 400px 以內 → 應該開始載入（但還沒播）
+  var top = v.getBoundingClientRect().top + W.pageYOffset;
+  jump(W, Math.max(0, top - 844 - 250));
+  await wait(1400);
+  L.push('  接近視窗即載入     : ' + (v.getAttribute('src') ? 'yes ✓' : 'NO ✗ 沒提前載'));
+
+  // 4) 捲到影片正中 → 應該在播
+  jump(W, Math.max(0, top - 300));
+  await wait(2500);
+  L.push('  可見時播放         : ' + (!v.paused ? 'yes ✓' : 'NO ✗ 沒播（headless 需 --autoplay-policy）'));
+
+  // 5) 捲回頂端 → 應該暫停
+  jump(W, 0);
+  await wait(1500);
+  L.push('  離開視窗即暫停     : ' + (v.paused ? 'yes ✓' : 'NO ✗ 還在播'));
+
+  // 6) 影片與 poster 比例一致
+  var pw = v.width, ph = v.height;
+  L.push('  影片標示尺寸       : ' + pw + 'x' + ph + ' (9:16=' + (Math.abs(pw/ph - 9/16) < 0.01 ? 'yes ✓' : 'no ✗') + ')');
+
+  report.push(L.join('\n'));
+  f.remove();
+}
+
+(async function(){
+  try {
+    await geometry();
+    await states();
+    out.textContent = 'RESULT\n' + report.join('\n');
+  } catch (e) {
+    out.textContent = 'RESULT\n' + report.join('\n') + '\n\n探針自身錯誤：' + e;
+  }
+  document.title = 'done';
+})();
+</script>

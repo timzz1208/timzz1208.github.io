@@ -1,0 +1,7 @@
+# 作業系統雜物
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 本機暫存
+_*.html
